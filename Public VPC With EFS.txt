@@ -1,0 +1,174 @@
+#!/bin/bash
+# ====================================================
+# Script: Create Public VPC + Subnets + EFS for ECS Fargate
+# Author: Waseem Abbas (Modified for ALB reachability)
+# ====================================================
+set -euo pipefail
+
+REGION="us-east-1"
+VPC_NAME="PublicVPC-EFS"
+EFS_NAME="FargateEFS"
+
+# ================ 1️⃣ Create VPC ================
+echo "🌐 Creating VPC..."
+VPC_ID=$(aws ec2 create-vpc \
+  --cidr-block 10.0.0.0/16 \
+  --region $REGION \
+  --query 'Vpc.VpcId' \
+  --output text)
+
+aws ec2 create-tags --resources $VPC_ID --tags Key=Name,Value=$VPC_NAME --region $REGION
+aws ec2 modify-vpc-attribute --vpc-id $VPC_ID --enable-dns-support "{\"Value\":true}" --region $REGION
+aws ec2 modify-vpc-attribute --vpc-id $VPC_ID --enable-dns-hostnames "{\"Value\":true}" --region $REGION
+
+echo "✅ VPC Created: $VPC_ID"
+
+# ================ 2️⃣ Create Subnets (2 Public) ================
+echo "📌 Creating Public Subnets..."
+PUB_SUBNET_1=$(aws ec2 create-subnet \
+  --vpc-id $VPC_ID \
+  --cidr-block 10.0.1.0/24 \
+  --availability-zone ${REGION}a \
+  --region $REGION \
+  --query 'Subnet.SubnetId' \
+  --output text)
+
+PUB_SUBNET_2=$(aws ec2 create-subnet \
+  --vpc-id $VPC_ID \
+  --cidr-block 10.0.2.0/24 \
+  --availability-zone ${REGION}b \
+  --region $REGION \
+  --query 'Subnet.SubnetId' \
+  --output text)
+
+aws ec2 modify-subnet-attribute --subnet-id $PUB_SUBNET_1 --map-public-ip-on-launch --region $REGION
+aws ec2 modify-subnet-attribute --subnet-id $PUB_SUBNET_2 --map-public-ip-on-launch --region $REGION
+
+aws ec2 create-tags --resources $PUB_SUBNET_1 --tags Key=Name,Value="${VPC_NAME}-Public-1" --region $REGION
+aws ec2 create-tags --resources $PUB_SUBNET_2 --tags Key=Name,Value="${VPC_NAME}-Public-2" --region $REGION
+
+echo "✅ Public Subnets Created:"
+echo " - $PUB_SUBNET_1"
+echo " - $PUB_SUBNET_2"
+
+# ================ 3️⃣ Internet Gateway + Route Table ================
+echo "🌍 Attaching Internet Gateway..."
+IGW_ID=$(aws ec2 create-internet-gateway --region $REGION --query 'InternetGateway.InternetGatewayId' --output text)
+aws ec2 attach-internet-gateway --vpc-id $VPC_ID --internet-gateway-id $IGW_ID --region $REGION
+aws ec2 create-tags --resources $IGW_ID --tags Key=Name,Value="${VPC_NAME}-IGW" --region $REGION
+
+RT_ID=$(aws ec2 create-route-table --vpc-id $VPC_ID --region $REGION --query 'RouteTable.RouteTableId' --output text)
+aws ec2 create-route --route-table-id $RT_ID --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW_ID --region $REGION
+aws ec2 associate-route-table --route-table-id $RT_ID --subnet-id $PUB_SUBNET_1 --region $REGION
+aws ec2 associate-route-table --route-table-id $RT_ID --subnet-id $PUB_SUBNET_2 --region $REGION
+aws ec2 create-tags --resources $RT_ID --tags Key=Name,Value="${VPC_NAME}-Public-RT" --region $REGION
+
+echo "✅ Internet Gateway + Routes configured."
+
+# ================
+# 4️⃣ Security Group for ECS & EFS
+# ================
+echo "🔐 Creating Security Group..."
+SG_ID=$(aws ec2 create-security-group \
+  --group-name ECS-EFS-SG-$(date +%s) \
+  --description "Security group for ECS Fargate with EFS access" \
+  --vpc-id $VPC_ID \
+  --region $REGION \
+  --query 'GroupId' \
+  --output text)
+
+# Inbound: allow NFS (2049)
+aws ec2 authorize-security-group-ingress \
+  --group-id $SG_ID \
+  --protocol tcp \
+  --port 2049 \
+  --cidr 0.0.0.0/0 \
+  --region $REGION
+
+# Inbound: allow HTTP (80) — for ALB traffic
+aws ec2 authorize-security-group-ingress \
+  --group-id $SG_ID \
+  --protocol tcp \
+  --port 80 \
+  --cidr 0.0.0.0/0 \
+  --region $REGION
+
+# Inbound: allow HTTPS (443) — optional
+aws ec2 authorize-security-group-ingress \
+  --group-id $SG_ID \
+  --protocol tcp \
+  --port 443 \
+  --cidr 0.0.0.0/0 \
+  --region $REGION
+
+echo "✅ Security Group Created: $SG_ID"
+
+# ================ 5️⃣ Create EFS ================
+echo "📁 Creating EFS File System..."
+EFS_ID=$(aws efs create-file-system \
+  --region $REGION \
+  --performance-mode generalPurpose \
+  --encrypted \
+  --tags Key=Name,Value=$EFS_NAME \
+  --query 'FileSystemId' \
+  --output text)
+
+echo "🕒 Waiting for EFS $EFS_ID to become available..."
+while true; do
+  STATUS=$(aws efs describe-file-systems \
+    --file-system-id $EFS_ID \
+    --region $REGION \
+    --query "FileSystems[0].LifeCycleState" \
+    --output text)
+  if [ "$STATUS" == "available" ]; then
+    echo "✅ EFS is now available: $EFS_ID"
+    break
+  else
+    echo "⏳ Current status: $STATUS ... waiting 5s"
+    sleep 5
+  fi
+done
+
+# ================ 6️⃣ Mount Targets ================
+echo "📌 Creating Mount Targets..."
+for SUBNET_ID in $PUB_SUBNET_1 $PUB_SUBNET_2; do
+  if ! aws efs describe-mount-targets --file-system-id $EFS_ID --region $REGION \
+    --query "MountTargets[?SubnetId=='$SUBNET_ID']" --output text | grep -q "$SUBNET_ID"; then
+    aws efs create-mount-target \
+      --file-system-id $EFS_ID \
+      --subnet-id $SUBNET_ID \
+      --security-groups $SG_ID \
+      --region $REGION
+    echo "✅ Mount target created in $SUBNET_ID"
+  else
+    echo "ℹ️ Mount target already exists for $SUBNET_ID"
+  fi
+done
+
+# ================ ✅ Summary ================
+echo "🎉 VPC + Subnets + EFS Setup Complete!"
+echo "VPC ID: $VPC_ID"
+echo "Public Subnet 1: $PUB_SUBNET_1"
+echo "Public Subnet 2: $PUB_SUBNET_2"
+echo "Security Group ID: $SG_ID"
+echo "EFS ID: $EFS_ID"
+echo "🌐 This VPC is ready for ECS + ALB + EFS setup."
+
+
+
+
+
+
+
+
+
+
+
+
+
+🎉 VPC + Subnets + EFS Setup Complete!
+VPC ID: vpc-060efb4818c5c4453
+Public Subnet 1: subnet-013b7afe9af3dc650
+Public Subnet 2: subnet-0da25a2291e42bd98
+Security Group ID: sg-017087d3b8cb3d6bc
+EFS ID: fs-05a0b4207225455dc
